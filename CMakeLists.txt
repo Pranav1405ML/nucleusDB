@@ -32,6 +32,7 @@ add_executable(nucleusDB
     src/main.cpp
     src/storage/page.cpp
     src/storage/slotted_page.cpp
+    src/storage/disk_manager.cpp
 )
 
 target_include_directories(nucleusDB PRIVATE include)
@@ -40,6 +41,7 @@ add_executable(nucleusDB_tests
     tests/test_main.cpp
     src/storage/page.cpp
     src/storage/slotted_page.cpp
+    src/storage/disk_manager.cpp
 )
 
 target_include_directories(nucleusDB_tests PRIVATE include)

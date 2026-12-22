@@ -1,8 +1,6 @@
-
 #include "slotted_page.h"
-
 #include <cstring>
-#include <stdexcept>
+#include <limits>
 
 namespace nucleus {
 
@@ -150,47 +148,78 @@ void SlottedPage::setSlot(
 }
 
 
-std::optional<uint16_t> SlottedPage::insert(
-    const std::vector<char>& record
-) {
-    // Empty records are not supported in v1.
+std::optional<uint16_t> SlottedPage::insert(const std::vector<char>& record) {
     if (record.empty()) {
         return std::nullopt;
     }
 
-    // Slot length is stored in uint16_t.
     if (record.size() > UINT16_MAX) {
         return std::nullopt;
     }
 
     PageHeader header = getHeader();
 
-    // Check whether a new slot and the record can fit.
-    std::size_t required =
-        SLOT_SIZE + record.size();
+    // Reuse a deleted slot if one exists.
+    std::optional<uint16_t> reusable_slot;
 
-    std::size_t available =
-        header.free_space_end - header.free_space_start;
+    for (uint16_t i = 0; i < header.slot_count; i++) {
+        Slot slot = getSlot(i);
 
-    if (required > available) {
+        if (slot.length == 0) {
+            reusable_slot = i;
+            break;
+        }
+    }
+
+    bool needs_new_slot = !reusable_slot.has_value();
+
+    // Avoid slot-count overflow.
+    if (needs_new_slot && header.slot_count == UINT16_MAX) {
         return std::nullopt;
     }
 
-    // Find the next slot ID.
-    uint16_t slot_id = header.slot_count;
+    // Calculate total available space, including fragmented space.
+    std::size_t live_bytes = 0;
 
-    // Reserve space for the record at the end of the page.
+    for (uint16_t i = 0; i < header.slot_count; i++) {
+        Slot slot = getSlot(i);
+
+        if (slot.length != 0) {
+            live_bytes += slot.length;
+        }
+    }
+
+    std::size_t total_available =
+        PAGE_SIZE - header.free_space_start - live_bytes;
+
+    std::size_t required =
+        record.size() + (needs_new_slot ? SLOT_SIZE : 0);
+
+    if (required > total_available) {
+        return std::nullopt;
+    }
+
+    // Compact if contiguous free space is insufficient.
+    if (required > freeSpace()) {
+        compact();
+        header = getHeader();
+    }
+
+    // Choose an existing deleted slot or allocate a new one.
+    uint16_t slot_id = reusable_slot.has_value()
+        ? reusable_slot.value()
+        : header.slot_count;
+
+    // Allocate record space from the end of the page.
     uint16_t record_offset =
         header.free_space_end - record.size();
 
-    // Copy record bytes into page memory.
     std::memcpy(
         page_.data() + record_offset,
         record.data(),
         record.size()
     );
 
-    // Store the record's location in the slot directory.
     Slot slot{
         record_offset,
         static_cast<uint16_t>(record.size())
@@ -198,9 +227,11 @@ std::optional<uint16_t> SlottedPage::insert(
 
     setSlot(slot_id, slot);
 
-    // Update page metadata.
-    header.slot_count++;
-    header.free_space_start += SLOT_SIZE;
+    if (needs_new_slot) {
+        header.slot_count++;
+        header.free_space_start += SLOT_SIZE;
+    }
+
     header.free_space_end = record_offset;
 
     setHeader(header);
@@ -255,6 +286,93 @@ std::size_t SlottedPage::freeSpace() const {
 
     return header.free_space_end -
            header.free_space_start;
+}
+
+
+bool SlottedPage::remove(uint16_t slot_id) {
+
+    PageHeader header = getHeader();
+
+    // Does this slot exist?
+    if (slot_id >= header.slot_count) {
+        return false;
+    }
+
+    Slot slot = getSlot(slot_id);
+
+    // Already deleted?
+    if (slot.length == 0) {
+        return false;
+    }
+
+    // Mark the slot as deleted.
+    slot.offset = 0;
+    slot.length = 0;
+
+    setSlot(slot_id, slot);
+
+    return true;
+}
+
+
+void SlottedPage::compact() {
+
+    PageHeader header = getHeader();
+
+    // Temporarily preserve all live records.
+    std::vector<std::vector<char>> records(
+        header.slot_count
+    );
+
+    for (uint16_t i = 0; i < header.slot_count; i++) {
+
+        Slot slot = getSlot(i);
+
+        if (slot.length == 0) {
+            continue;
+        }
+
+        const char* start =
+            page_.data() + slot.offset;
+
+        records[i] = std::vector<char>(
+            start,
+            start + slot.length
+        );
+    }
+
+    // Repack records from the end of the page.
+    uint16_t new_free_end = PAGE_SIZE;
+
+    for (uint16_t i = 0; i < header.slot_count; i++) {
+
+        if (records[i].empty()) {
+            continue;
+        }
+
+        uint16_t length =
+            static_cast<uint16_t>(records[i].size());
+
+        new_free_end -= length;
+
+        std::memcpy(
+            page_.data() + new_free_end,
+            records[i].data(),
+            length
+        );
+
+        // Update offset, preserve slot ID.
+        Slot slot{
+            new_free_end,
+            length
+        };
+
+        setSlot(i, slot);
+    }
+
+    header.free_space_end = new_free_end;
+
+    setHeader(header);
 }
 
 }
